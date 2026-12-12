@@ -152,7 +152,7 @@ def load(path, mtime):
     gp["survey_date"] = pd.to_datetime(gp["survey_date"].astype("object"), dayfirst=True, errors="coerce")
     d["gp"] = gp
 
-    d["village"] = d["village"].dropna(subset=["village_id"]).copy()
+    d["village"] = d["village"].dropna(subset=["village_id"]).drop_duplicates("village_id").copy()
 
     b = d["booth"].dropna(subset=["booth_id"]).copy()
     for c in ["booth_no_old", "booth_no_new", "female_voters", "male_voters", "total_voters"]:
@@ -233,6 +233,22 @@ def fmt(n):
     return f"{int(n):,}"
 
 
+PLACEHOLDERS = ("Block mapped nahi hai", "GP mapped nahi hai")
+
+
+def _nz_unique(s):
+    s = pd.to_numeric(s, errors="coerce")
+    return int(s[s > 0].nunique())
+
+
+def n_booths(df):
+    """Booth count = number of different NON-ZERO values in the New Booth No. column."""
+    if df is None or df.empty or "booth_no_new" not in df.columns:
+        return 0
+    s = pd.to_numeric(df["booth_no_new"], errors="coerce")
+    return int(s[s > 0].nunique())
+
+
 
 def religion_cards(Cc):
     rt = Cc.groupby("religion")["voters"].sum()
@@ -251,7 +267,7 @@ def religion_cards(Cc):
 
 def summary_table(vm, Bs, Es, Cc, drop_empty=False):
     # one row per village: voters, Hindu/Muslim, 2022 votes, lead party
-    vb = Bs.groupby("village_id").agg(booths=("booth_id", "count"), male=("male_voters", "sum"),
+    vb = Bs.groupby("village_id").agg(booths=("booth_no_new", _nz_unique), male=("male_voters", "sum"),
                                       female=("female_voters", "sum"),
                                       total=("total_voters", "sum")).reset_index()
     ve = Es.groupby("village_id")[PARTIES].sum().reset_index()
@@ -302,6 +318,7 @@ D = load(path, os.path.getmtime(path))
 gp, village, booth, election, caste, person = (D[k] for k in ["gp", "village", "booth", "election", "caste", "person"])
 
 vfull = village.merge(gp, on="gp_id", how="left")
+vfull["mapped"] = vfull["gram_panchayat"].notna()  # village is linked to a named Gram Panchayat
 vfull["gram_panchayat"] = vfull["gram_panchayat"].fillna("GP mapped nahi hai")
 vfull["block"] = vfull["block"].fillna("Block mapped nahi hai")
 vfull["village_name"] = vfull["village_name"].fillna(vfull["village_id"])
@@ -335,15 +352,21 @@ with tab_over:
     # ---------------- KPI cards ----------------
     st.markdown("### 📊 एक नज़र में (At a glance)")
     male, female, total = (int(Bs[c].sum()) for c in ["male_voters", "female_voters", "total_voters"])
+    mp = vs[vs["mapped"]]  # only villages linked to a Gram Panchayat are counted
     cards([
-        ("🏢", "ब्लॉक", vs["block"].nunique()),
-        ("🏘️", "ग्राम पंचायत", vs["gram_panchayat"].nunique()),
-        ("🏡", "गाँव", len(vs)),
-        ("🏫", "कुल बूथ", fmt(len(Bs))),
+        ("🏢", "ब्लॉक", mp.loc[~mp["block"].isin(PLACEHOLDERS), "block"].nunique()),
+        ("🏘️", "ग्राम पंचायत", mp["gram_panchayat"].nunique()),
+        ("🏡", "गाँव", len(mp)),
+        ("🏫", "कुल बूथ", fmt(n_booths(Bs))),
         ("🧑‍🤝‍🧑", "कुल वोटर", fmt(total)),
         ("👨", "पुरुष", fmt(male), f"{male / total * 100:.1f}%" if total else ""),
         ("👩", "महिला", fmt(female), f"{female / total * 100:.1f}%" if total else ""),
     ])
+
+    _bn = pd.to_numeric(Bs["booth_no_new"], errors="coerce")
+    st.caption(f"ℹ️ गिनती: सिर्फ GP से जुड़े गाँव गिने गए ({int((~vs['mapped']).sum())} गाँव का GP_ID खाली है – शामिल नहीं). "
+               f"बूथ = New Booth No. के अलग-अलग non-zero नंबर | Booth rows: {len(Bs)}, "
+               f"New No. 0/खाली: {int((_bn.fillna(0) <= 0).sum())}, दोहराए नंबर: {int(_bn[_bn > 0].duplicated().sum())}")
 
     st.markdown("### 🟠 हिन्दू / 🟢 मुस्लिम वोटर")
     religion_cards(Call)
@@ -356,11 +379,11 @@ with tab_over:
         tot = Es[PARTIES].sum()
         gt = tot.sum()
         winner = tot.idxmax()
-        cards([("✅", "कुल पड़े वोट", fmt(gt), f"{len(Es)} बूथ का result")] +
+        cards([("✅", "कुल पड़े वोट", fmt(gt), f"{n_booths(Es)} बूथ का result")] +
               [(ICONS[p], p, fmt(tot[p]), f"{tot[p] / gt * 100:.1f}%") for p in PARTIES] +
               [("🏆", "आगे (Lead)", winner, f"+{fmt(tot[winner] - tot.drop(winner).max())} वोट")])
         st.markdown(f'<div class="note">Result सिर्फ उन बूथ का है जिनका data enter हो चुका है '
-                    f'({len(Es)} / {len(Bs)} बूथ).</div>', unsafe_allow_html=True)
+                    f'({n_booths(Es)} / {n_booths(Bs)} बूथ).</div>', unsafe_allow_html=True)
 
     # ---------------- Row of 3 small charts ----------------
     st.markdown("### 📈 मुख्य ग्राफ")
@@ -587,7 +610,7 @@ with tab_vill:
     # ---------------- 1. Voters ----------------
     st.subheader("👥 मतदाता (Voters)")
     male, female, total = int(B["male_voters"].sum()), int(B["female_voters"].sum()), int(B["total_voters"].sum())
-    cards([("🏫", "कुल बूथ", len(B)), ("🧑‍🤝‍🧑", "कुल वोटर", f"{total:,}"),
+    cards([("🏫", "कुल बूथ", n_booths(B)), ("🧑‍🤝‍🧑", "कुल वोटर", f"{total:,}"),
            ("👨", "पुरुष", f"{male:,}"), ("👩", "महिला", f"{female:,}"), ("⭐", "प्रमुख लोग", len(P))])
 
     if B.empty:
@@ -636,7 +659,7 @@ with tab_vill:
         cards([(ICONS[p], p, f"{int(tot_v[p]):,}", f"{tot_v[p] / tot_v.sum() * 100:.1f}%", PARTY_COLORS[p])
                for p in PARTIES])
         st.markdown(f'<div class="note">Result {E["village_id"].nunique()} / {len(vlist)} गाँव '
-                    f'({len(E)} / {len(B)} बूथ) का enter हुआ है।</div>', unsafe_allow_html=True)
+                    f'({n_booths(E)} / {n_booths(B)} बूथ) का enter हुआ है।</div>', unsafe_allow_html=True)
         a, b = st.columns(2)
         with a:
             d = tot_v.reset_index()

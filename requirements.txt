@@ -4,3 +4,5 @@ pandas
 plotly
 reportlab
 streamlit
+fpdf2 
+uharfbuzz
